@@ -49,6 +49,7 @@ interface ProcessedCreateTask {
     task: CreateTask;
     status: 'pending' | 'executed' | 'expired' | 'cancelled';
     isInCreateWindow: boolean;
+    lacksCreatePermissions: boolean;
 }
 
 interface ProcessedDeleteTask {
@@ -127,9 +128,61 @@ class FlowScheduleProcessor extends ProcessorBase {
     }
 
     /**
+     * Checks whether the FlowScheduler contract has CFA ACL create permission and
+     * sufficient flow rate allowance from the sender to execute a create task.
+     * Defaults to true on RPC/metadata errors to avoid false negatives (suppressing real alerts).
+     */
+    private async checkCreatePermissions(task: CreateTask): Promise<{ hasCreatePermissions: boolean; permissions: number; flowRateAllowance: bigint }> {
+        try {
+            const publicClient = createPublicClient({
+                transport: http(this.rpcUrl)
+            });
+
+            const chainId = await publicClient.getChainId();
+            const network = sfMeta.getNetworkByChainId(chainId);
+            if (!network) {
+                console.warn(`Network not found for chainId ${chainId}, assuming create permissions exist`);
+                return { hasCreatePermissions: true, permissions: 0, flowRateAllowance: 0n };
+            }
+
+            const cfaAddress = network.contractsV1.cfaV1 as `0x${string}` | undefined;
+            const flowSchedulerAddress = network.contractsV1.flowScheduler as `0x${string}` | undefined;
+            if (!cfaAddress || !flowSchedulerAddress) {
+                console.warn(`Missing cfaV1 or flowScheduler address for chainId ${chainId}, assuming create permissions exist`);
+                return { hasCreatePermissions: true, permissions: 0, flowRateAllowance: 0n };
+            }
+
+            const superToken = task.superToken as `0x${string}`;
+            const sender = task.sender as `0x${string}`;
+
+            // getFlowOperatorData returns [flowOperatorId, permissions, flowRateAllowance]
+            const operatorData = await publicClient.readContract({
+                address: cfaAddress,
+                abi: cfaAbi,
+                functionName: 'getFlowOperatorData',
+                args: [superToken, sender, flowSchedulerAddress]
+            }) as [`0x${string}`, number, bigint];
+
+            const permissions = Number(operatorData[1]);
+            const flowRateAllowance = BigInt(operatorData[2]);
+            const requiredFlowRate = BigInt(task.flowRate);
+
+            // Bit 0 (1 << 0) is CREATE_FLOW permission in ConstantFlowAgreementV1
+            const hasCreateFlag = (permissions & 1) === 1;
+            const hasSufficientAllowance = flowRateAllowance >= requiredFlowRate;
+            const hasCreatePermissions = hasCreateFlag && hasSufficientAllowance;
+
+            return { hasCreatePermissions, permissions, flowRateAllowance };
+        } catch (error) {
+            console.warn(`Error checking create permissions for task ${task.id}:`, error);
+            return { hasCreatePermissions: true, permissions: 0, flowRateAllowance: 0n };
+        }
+    }
+
+    /**
      * Determines the status and window state of a create task
      */
-    private getCreateTaskStatus(task: CreateTask): ProcessedCreateTask {
+    private async getCreateTaskStatus(task: CreateTask): Promise<ProcessedCreateTask> {
         const now = Math.floor(Date.now() / 1000);
         const isExecuted = task.executedAt !== null;
         const isCancelled = task.cancelledAt !== null;
@@ -152,10 +205,19 @@ class FlowScheduleProcessor extends ProcessorBase {
             now >= task.startDate && // Start date has passed
             now <= (task.startDate + task.startDateMaxDelay); // Within max delay window
 
+        let lacksCreatePermissions = false;
+
+        // Only check ACL permissions for tasks that are in the create window
+        if (isInCreateWindow) {
+            const permissionState = await this.checkCreatePermissions(task);
+            lacksCreatePermissions = !permissionState.hasCreatePermissions;
+        }
+
         return {
             task,
             status,
-            isInCreateWindow
+            isInCreateWindow,
+            lacksCreatePermissions
         };
     }
 
@@ -263,7 +325,7 @@ class FlowScheduleProcessor extends ProcessorBase {
      */
     public async getProcessedCreateTasks(): Promise<ProcessedCreateTask[]> {
         const createTasks = await this.getCreateTasks();
-        return createTasks.map(task => this.getCreateTaskStatus(task));
+        return Promise.all(createTasks.map(task => this.getCreateTaskStatus(task)));
     }
 
     /**
@@ -319,6 +381,8 @@ async function main() {
 
         // Additional categorization for hierarchical summary
         const createsInWindow = pendingCreates.filter(t => t.isInCreateWindow);
+        const createsInWindowExecutable = createsInWindow.filter(t => !t.lacksCreatePermissions);
+        const createsInWindowNoPermissions = createsInWindow.filter(t => t.lacksCreatePermissions);
         const deletesInWindow = pendingDeletes.filter(t => t.isInDeleteWindow);
         const deletesInWindowFlowing = pendingDeletes.filter(t => t.isInDeleteWindow && !t.isNotFlowing);
 
@@ -335,7 +399,11 @@ async function main() {
             if (t.isInCreateWindow) {
                 const timeSinceInWindow = now - t.task.startDate;
                 const timeRemainingInWindow = (t.task.startDate + t.task.startDateMaxDelay) - now;
-                console.log(chalk.green.bold(`(Can be executed now - in window for ${formatDuration(timeSinceInWindow)}, remaining ${formatDuration(timeRemainingInWindow)})`));
+                if (t.lacksCreatePermissions) {
+                    console.log(chalk.red.bold(`(In create window for ${formatDuration(timeSinceInWindow)}, remaining ${formatDuration(timeRemainingInWindow)} - Lacks create permissions or flow rate allowance)`));
+                } else {
+                    console.log(chalk.green.bold(`(Can be executed now - in window for ${formatDuration(timeSinceInWindow)}, remaining ${formatDuration(timeRemainingInWindow)})`));
+                }
             } else if (showAll) {
                 console.log(`(Can be executed in: ${formatDuration(timeUntilExecution)})`);
             }
@@ -422,6 +490,8 @@ async function main() {
         console.log(`Total Create Tasks: ${processedCreates.length}`);
         console.log(`  ├─ Pending: ${pendingCreates.length}`);
         console.log(`  │   └─ In create window: ${createsInWindow.length}`);
+        console.log(`  │       ├─ Executable: ${createsInWindowExecutable.length}`);
+        console.log(`  │       └─ Lacks permissions: ${createsInWindowNoPermissions.length}`);
         console.log(`  ├─ Executed: ${executedCreates.length}`);
         console.log(`  ├─ Expired: ${expiredCreates.length}`);
         console.log(`  └─ Cancelled: ${cancelledCreates.length}`);

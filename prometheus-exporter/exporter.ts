@@ -254,8 +254,10 @@ class Exporter {
                 const now = Math.floor(Date.now() / 1000);
                 
                 // Count create tasks that are overdue for execution
+                // Only count tasks that are: in window and have required ACL permissions/allowance
                 const createOverdue = processedCreates.filter(t => {
                     if (!t.isInCreateWindow) return false;
+                    if (t.lacksCreatePermissions) return false; // Must have create permission & sufficient flow rate allowance
                     const timeInWindow = now - t.task.startDate;
                     return timeInWindow >= OVERDUE_THRESHOLD;
                 }).length;
